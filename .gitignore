@@ -1,0 +1,16 @@
+# Local runtime and Python caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Personal AllConnect data (the app recreates this locally)
+data/
+*.sqlite3
+*.sqlite3-*
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
