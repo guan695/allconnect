@@ -1,19 +1,29 @@
 from __future__ import annotations
 
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QPainter, QPen
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGraphicsItem,
     QGraphicsLineItem,
+    QGraphicsPathItem,
     QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsTextItem,
@@ -47,8 +57,9 @@ from allconnect_core import (
 
 
 NODE_WIDTH = 280
-NODE_HEIGHT = 74
+NODE_HEIGHT = 82
 GRAPH_LIMIT = 150
+MIN_GRAPH_SCALE = 0.82
 KIND_LABELS = {"pdf": "PDF", "web": "网页", "file": "文件"}
 
 
@@ -58,46 +69,72 @@ def shortened(text: str, limit: int = 54) -> str:
 
 
 class NodeItem(QGraphicsRectItem):
-    def __init__(self, title: str, subtitle: str, color: str, meta: dict, activate):
+    def __init__(
+        self,
+        title: str,
+        subtitle: str,
+        color: str,
+        meta: dict,
+        activate,
+        toggle=None,
+    ):
         super().__init__(0, 0, NODE_WIDTH, NODE_HEIGHT)
         self.meta = meta
         self.activate = activate
+        self.toggle = toggle
         self.base_color = QColor(color)
         self.setBrush(self.base_color)
-        self.setPen(QPen(QColor("#d9e1eb"), 1.2))
+        self.setPen(QPen(QColor("#cdd7e5"), 1.2))
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setToolTip(f"{title}\n{subtitle}".strip())
 
-        title_item = QGraphicsTextItem(shortened(title), self)
+        title_item = QGraphicsTextItem(shortened(title, 42), self)
         title_item.setDefaultTextColor(QColor("#172033"))
         title_font = QFont("Microsoft YaHei UI", 10)
         title_font.setBold(True)
         title_item.setFont(title_font)
         title_item.setTextWidth(NODE_WIDTH - 24)
-        title_item.setPos(12, 8)
+        title_item.setPos(17, 9)
         title_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
         subtitle_item = QGraphicsTextItem(shortened(subtitle, 64), self)
         subtitle_item.setDefaultTextColor(QColor("#637083"))
         subtitle_item.setFont(QFont("Microsoft YaHei UI", 8))
         subtitle_item.setTextWidth(NODE_WIDTH - 24)
-        subtitle_item.setPos(12, 38)
+        subtitle_item.setPos(17, 44)
         subtitle_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.labels = [title_item, subtitle_item]
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged:
-            self.setPen(QPen(QColor("#315efb") if value else QColor("#d9e1eb"), 2.4 if value else 1.2))
+            self.setPen(QPen(QColor("#315efb") if value else QColor("#cdd7e5"), 2.4 if value else 1.2))
         return super().itemChange(change, value)
 
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(self.pen())
+        painter.setBrush(self.brush())
+        painter.drawRoundedRect(self.rect(), 10, 10)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.base_color.darker(122))
+        painter.drawRoundedRect(QRectF(0, 12, 5, NODE_HEIGHT - 24), 2.5, 2.5)
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        if self.toggle and event.button() == Qt.MouseButton.LeftButton:
+            meta = dict(self.meta)
+            QTimer.singleShot(0, lambda: self.toggle(meta))
+
     def mouseDoubleClickEvent(self, event):
-        self.activate(self.meta)
+        if not self.toggle:
+            self.activate(self.meta)
         event.accept()
 
 
 class GraphView(QGraphicsView):
     node_selected = Signal(dict)
     node_activated = Signal(dict)
+    node_toggled = Signal(dict)
 
     def __init__(self):
         self.graph_scene = QGraphicsScene()
@@ -118,19 +155,23 @@ class GraphView(QGraphicsView):
     def wheelEvent(self, event):
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
         current = self.transform().m11()
-        if 0.25 <= current * factor <= 3.5:
+        if MIN_GRAPH_SCALE <= current * factor <= 3.0:
             self.scale(factor, factor)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             selected = [item for item in self.graph_scene.selectedItems() if isinstance(item, NodeItem)]
             if selected:
-                self.node_activated.emit(selected[0].meta)
+                signal = self.node_toggled if selected[0].toggle else self.node_activated
+                signal.emit(selected[0].meta)
                 return
         super().keyPressEvent(event)
 
     def _activate(self, meta: dict):
         self.node_activated.emit(meta)
+
+    def _toggle(self, meta: dict):
+        self.node_toggled.emit(meta)
 
     def clear_graph(self):
         self.graph_scene.clear()
@@ -147,9 +188,141 @@ class GraphView(QGraphicsView):
     def fit_content(self):
         bounds = self.graph_scene.itemsBoundingRect()
         if not bounds.isEmpty():
+            self.resetTransform()
             self.fitInView(bounds.adjusted(-50, -50, 50, 50), Qt.AspectRatioMode.KeepAspectRatio)
-            if self.transform().m11() > 1.0:
+            scale = self.transform().m11()
+            if scale < MIN_GRAPH_SCALE:
                 self.resetTransform()
+                self.scale(MIN_GRAPH_SCALE, MIN_GRAPH_SCALE)
+            elif scale > 1.0:
+                self.resetTransform()
+            self.centerOn(bounds.center())
+
+    def focus_node(self, meta: dict, reveal_next: bool = False):
+        for item in self.graph_scene.items():
+            if not isinstance(item, NodeItem):
+                continue
+            if item.meta.get("kind") == meta.get("kind") and item.meta.get("id") == meta.get("id"):
+                center = item.sceneBoundingRect().center()
+                self.centerOn(center.x() + (70 if reveal_next else 0), center.y())
+                return
+
+    def _add_curve(self, left: tuple[float, float], right: tuple[float, float], color: str):
+        start_x = left[0] + NODE_WIDTH
+        start_y = left[1] + NODE_HEIGHT / 2
+        end_x = right[0]
+        end_y = right[1] + NODE_HEIGHT / 2
+        bend = max(45.0, (end_x - start_x) * 0.45)
+        path = QPainterPath()
+        path.moveTo(start_x, start_y)
+        path.cubicTo(start_x + bend, start_y, end_x - bend, end_y, end_x, end_y)
+        edge = QGraphicsPathItem(path)
+        edge.setPen(QPen(QColor(color), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        edge.setZValue(-1)
+        self.graph_scene.addItem(edge)
+
+    def render_collection_graph(self, data: dict):
+        if not data["collections"]:
+            self.render_empty("还没有栏目，点击“新建栏目”开始整理")
+            return
+        self.clear_graph()
+        levels: dict[int, list[tuple[str, dict]]] = defaultdict(list)
+        for row in data["collections"]:
+            levels[row["level"]].append(("collection", row))
+        for row in data["notes"]:
+            levels[row["level"]].append(("note", row))
+        for row in data["sources"]:
+            levels[row["level"]].append(("source", row))
+
+        positions: dict[tuple[str, int], tuple[float, float]] = {}
+        for level in sorted(levels):
+            for index, (kind, row) in enumerate(levels[level]):
+                graph_id = row.get("graph_id", row["id"])
+                positions[(kind, graph_id)] = (level * 360.0, index * 116.0)
+
+        edge_colors = {
+            ("collection", "collection"): "#6f8fc5",
+            ("collection", "note"): "#9dabc0",
+            ("note", "source"): "#c69a73",
+        }
+        for left_kind, left_id, right_kind, right_id in data["edges"]:
+            left = positions.get((left_kind, left_id))
+            right = positions.get((right_kind, right_id))
+            if not left or not right:
+                continue
+            self._add_curve(left, right, edge_colors[(left_kind, right_kind)])
+
+        for row in data["collections"]:
+            has_children = row["child_count"] + row["note_count"] > 0
+            marker = "▼" if row["expanded"] else "▶" if has_children else "•"
+            subtitle = (
+                f"{marker} 栏目 · {row['child_count']} 个子栏目 · "
+                f"{row['note_count']} 篇直接笔记"
+            )
+            meta = {
+                "kind": "collection",
+                "id": row["id"],
+                "graph_toggle": has_children,
+            }
+            item = NodeItem(
+                row["name"],
+                subtitle,
+                "#e5ebff" if row["expanded"] else "#eef2ff",
+                meta,
+                self._activate,
+                self._toggle if has_children else None,
+            )
+            item.setPos(*positions[("collection", row["id"])])
+            self.graph_scene.addItem(item)
+
+        for row in data["notes"]:
+            has_sources = row["source_count"] > 0
+            marker = "▼" if row["expanded"] else "▶" if has_sources else "•"
+            subtitle = f"{marker} 笔记 · {row['source_count']} 个来源"
+            if not row["available"]:
+                subtitle += " · 文件不可用"
+            meta = {
+                "kind": "note",
+                "id": row["id"],
+                "graph_toggle": has_sources,
+            }
+            item = NodeItem(
+                row["title"],
+                subtitle,
+                "#dce9ff" if row["available"] else "#e7e9ed",
+                meta,
+                self._activate,
+                self._toggle if has_sources else None,
+            )
+            item.setPos(*positions[("note", row["id"])])
+            self.graph_scene.addItem(item)
+
+        colors = {"pdf": "#ffe4dc", "web": "#ddf5e8", "file": "#eee5ff"}
+        for row in data["sources"]:
+            graph_id = row.get("graph_id", row["id"])
+            source_kind = KIND_LABELS[row["kind"]]
+            source_subtitle = (
+                f"{source_kind} · 当前连接"
+                if row["available"]
+                else f"{source_kind} · 文件不可用"
+            )
+            item = NodeItem(
+                row["title"],
+                source_subtitle,
+                colors[row["kind"]] if row["available"] else "#e7e9ed",
+                {
+                    "kind": "source",
+                    "id": row["id"],
+                    "link_id": row.get("link_id"),
+                    "link_kind": "note",
+                },
+                self._activate,
+            )
+            item.setPos(*positions[("source", graph_id)])
+            self.graph_scene.addItem(item)
+
+        self.graph_scene.setSceneRect(self.graph_scene.itemsBoundingRect().adjusted(-100, -100, 100, 100))
+        self.fit_content()
 
     def render_overview(self, groups: list[dict], edges: list[tuple]):
         if not groups:
@@ -518,6 +691,350 @@ class LinkDialog(QDialog):
         )
 
 
+class CollectionDialog(QDialog):
+    def __init__(
+        self,
+        db: Database,
+        parent=None,
+        collection: dict | None = None,
+        default_parent_id: int | None = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("编辑栏目" if collection else "新建栏目")
+        self.resize(520, 330)
+        layout = QVBoxLayout(self)
+        title = QLabel("编辑栏目" if collection else "新建栏目")
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+        form = QFormLayout()
+        self.name = QLineEdit(collection["name"] if collection else "")
+        self.name.setPlaceholderText("例如：硕士论文研究、Koopman、ESO")
+        self.parent_combo = QComboBox()
+        self.parent_combo.addItem("（顶层栏目）", None)
+        rows = db.list_collections()
+        by_id = {row["id"]: row for row in rows}
+
+        def path_for(row: dict) -> str:
+            names = [row["name"]]
+            parent_id = row["parent_id"]
+            seen = {row["id"]}
+            while parent_id in by_id and parent_id not in seen:
+                seen.add(parent_id)
+                parent_row = by_id[parent_id]
+                names.append(parent_row["name"])
+                parent_id = parent_row["parent_id"]
+            return " / ".join(reversed(names))
+
+        current_id = collection["id"] if collection else None
+        for row in rows:
+            ancestor_id = row["parent_id"]
+            descendant = False
+            while current_id is not None and ancestor_id in by_id:
+                if ancestor_id == current_id:
+                    descendant = True
+                    break
+                ancestor_id = by_id[ancestor_id]["parent_id"]
+            if row["id"] == current_id or descendant:
+                continue
+            self.parent_combo.addItem(path_for(row), row["id"])
+        selected_parent = collection["parent_id"] if collection else default_parent_id
+        index = self.parent_combo.findData(selected_parent)
+        self.parent_combo.setCurrentIndex(max(0, index))
+        self.description = QPlainTextEdit(collection["description"] if collection else "")
+        self.description.setPlaceholderText("可选：记录这个栏目的范围或用途")
+        self.description.setMaximumHeight(110)
+        form.addRow("栏目名称", self.name)
+        form.addRow("父栏目", self.parent_combo)
+        form.addRow("栏目备注", self.description)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._validate)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.name.setFocus()
+
+    def _validate(self):
+        if not self.name.text().strip():
+            QMessageBox.warning(self, "无法保存", "请填写栏目名称。")
+            return
+        self.accept()
+
+    def values(self) -> tuple[str, str, int | None]:
+        return (
+            self.name.text().strip(),
+            self.description.toPlainText().strip(),
+            self.parent_combo.currentData(),
+        )
+
+
+class CollectionNotesDialog(QDialog):
+    def __init__(self, db: Database, collection: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("编辑栏目笔记")
+        self.resize(800, 660)
+        layout = QVBoxLayout(self)
+        title = QLabel(f"栏目笔记：{collection['name']}")
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+        notice = QLabel("按本地文件夹逐层展开，勾选 Markdown 笔记；同一篇笔记可以属于多个栏目。")
+        notice.setObjectName("notice")
+        layout.addWidget(notice)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索文件夹、文件名、笔记标题或完整路径…")
+        layout.addWidget(self.search)
+        controls = QHBoxLayout()
+        collapse = QPushButton("全部收起")
+        collapse.clicked.connect(self._collapse_roots)
+        expand_selected = QPushButton("展开已选")
+        expand_selected.clicked.connect(self._expand_selected)
+        controls.addWidget(collapse)
+        controls.addWidget(expand_selected)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["本地文件夹 / Markdown 文件", "笔记标题 / 数量"])
+        self.tree.setColumnWidth(0, 470)
+        self.tree.setColumnWidth(1, 230)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tree.setUniformRowHeights(True)
+        layout.addWidget(self.tree, 1)
+        selected = db.collection_note_ids(collection["id"])
+        notes = db.list_notes(limit=10000)
+        roots = {row["id"]: row for row in db.list_roots("note")}
+        self.note_items: list[QTreeWidgetItem] = []
+        folder_items: dict[tuple[int, tuple[str, ...]], QTreeWidgetItem] = {}
+        folder_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+        file_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+
+        self.tree.blockSignals(True)
+        for root_id, root in roots.items():
+            root_path = Path(root["path"])
+            root_item = QTreeWidgetItem([root_path.name or str(root_path), "0 篇"])
+            root_item.setIcon(0, folder_icon)
+            root_item.setToolTip(0, str(root_path))
+            root_item.setData(
+                0,
+                Qt.ItemDataRole.UserRole,
+                {"kind": "folder", "search": str(root_path).casefold()},
+            )
+            self.tree.addTopLevelItem(root_item)
+            folder_items[(root_id, ())] = root_item
+
+        for note in notes:
+            root_id = note["root_id"]
+            root = roots.get(root_id)
+            if not root:
+                continue
+            note_path = Path(note["path"])
+            try:
+                relative = note_path.relative_to(Path(root["path"]))
+            except ValueError:
+                relative = Path(note_path.name)
+            parent_item = folder_items[(root_id, ())]
+            current_parts: tuple[str, ...] = ()
+            for folder_name in relative.parts[:-1]:
+                current_parts += (folder_name,)
+                key = (root_id, current_parts)
+                if key not in folder_items:
+                    folder_item = QTreeWidgetItem([folder_name, "0 篇"])
+                    folder_item.setIcon(0, folder_icon)
+                    folder_path = Path(root["path"]).joinpath(*current_parts)
+                    folder_item.setToolTip(0, str(folder_path))
+                    folder_item.setData(
+                        0,
+                        Qt.ItemDataRole.UserRole,
+                        {"kind": "folder", "search": str(folder_path).casefold()},
+                    )
+                    parent_item.addChild(folder_item)
+                    folder_items[key] = folder_item
+                parent_item = folder_items[key]
+            file_label = relative.name + (" · 不可用" if not note["available"] else "")
+            item = QTreeWidgetItem([file_label, note["title"]])
+            item.setIcon(0, file_icon)
+            item.setData(
+                0,
+                Qt.ItemDataRole.UserRole,
+                {
+                    "kind": "note",
+                    "id": note["id"],
+                    "search": f"{note['title']} {note['path']}".casefold(),
+                },
+            )
+            item.setToolTip(0, note["path"])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                0,
+                Qt.CheckState.Checked if note["id"] in selected else Qt.CheckState.Unchecked,
+            )
+            parent_item.addChild(item)
+            self.note_items.append(item)
+        self._update_folder_counts()
+        self.tree.blockSignals(False)
+        for index in range(self.tree.topLevelItemCount()):
+            self.tree.topLevelItem(index).setExpanded(True)
+        self._expand_selected()
+        self.count_label = QLabel()
+        layout.addWidget(self.count_label)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.search.textChanged.connect(self._filter_tree)
+        self.tree.itemChanged.connect(lambda _: self._update_count())
+        self._update_count()
+
+    def _update_folder_counts(self):
+        def count_notes(item: QTreeWidgetItem) -> int:
+            meta = item.data(0, Qt.ItemDataRole.UserRole) or {}
+            if meta.get("kind") == "note":
+                return 1
+            count = sum(count_notes(item.child(index)) for index in range(item.childCount()))
+            item.setText(1, f"{count} 篇")
+            return count
+
+        for index in range(self.tree.topLevelItemCount()):
+            count_notes(self.tree.topLevelItem(index))
+
+    def _collapse_roots(self):
+        self.tree.collapseAll()
+
+    def _expand_selected(self):
+        for item in self.note_items:
+            if item.checkState(0) != Qt.CheckState.Checked:
+                continue
+            parent = item.parent()
+            while parent:
+                parent.setExpanded(True)
+                parent = parent.parent()
+
+    def _filter_tree(self, text: str):
+        query = text.strip().casefold()
+
+        def filter_item(item: QTreeWidgetItem, parent_match: bool = False) -> bool:
+            meta = item.data(0, Qt.ItemDataRole.UserRole) or {}
+            own_match = not query or query in meta.get("search", "")
+            if meta.get("kind") == "note":
+                visible = parent_match or own_match
+            else:
+                child_match = False
+                for index in range(item.childCount()):
+                    if filter_item(item.child(index), parent_match or own_match):
+                        child_match = True
+                visible = own_match or child_match
+                if query and visible:
+                    item.setExpanded(True)
+            item.setHidden(not visible)
+            return visible
+
+        for index in range(self.tree.topLevelItemCount()):
+            filter_item(self.tree.topLevelItem(index))
+
+    def _update_count(self):
+        self.count_label.setText(f"已选择 {len(self.selected_note_ids())} 篇笔记")
+
+    def selected_note_ids(self) -> list[int]:
+        return [
+            item.data(0, Qt.ItemDataRole.UserRole)["id"]
+            for item in self.note_items
+            if item.checkState(0) == Qt.CheckState.Checked
+        ]
+
+
+class NoteTitleDialog(QDialog):
+    def __init__(self, note: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("编辑笔记标题")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        title = QLabel("编辑笔记标题")
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+        default_title = Path(note["path"]).stem
+        notice = QLabel(f"留空可恢复为文件名：{default_title}\n不会重命名或修改 Markdown 文件。")
+        notice.setObjectName("notice")
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+        self.title = QLineEdit(note["title"])
+        self.title.selectAll()
+        layout.addWidget(self.title)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.title.setFocus()
+
+    def value(self) -> str:
+        return self.title.text().strip()
+
+
+class NoteCollectionsDialog(QDialog):
+    def __init__(self, db: Database, note: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("编辑笔记栏目")
+        self.resize(620, 540)
+        layout = QVBoxLayout(self)
+        title = QLabel(f"所属栏目：{note['title']}")
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+        notice = QLabel("勾选可加入栏目，取消勾选可解除归属；不会删除 Markdown 文件。")
+        notice.setObjectName("notice")
+        layout.addWidget(notice)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["栏目", "直接笔记"])
+        self.tree.setColumnWidth(0, 470)
+        self.tree.setUniformRowHeights(True)
+        layout.addWidget(self.tree, 1)
+
+        selected = {row["id"] for row in db.collections_for_note(note["id"])}
+        self.collection_items: list[QTreeWidgetItem] = []
+        items: dict[int, QTreeWidgetItem] = {}
+        rows = db.list_collections()
+        for row in rows:
+            item = QTreeWidgetItem([row["name"], str(row["note_count"])])
+            item.setData(0, Qt.ItemDataRole.UserRole, row["id"])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                0,
+                Qt.CheckState.Checked if row["id"] in selected else Qt.CheckState.Unchecked,
+            )
+            items[row["id"]] = item
+            self.collection_items.append(item)
+        for row in rows:
+            parent_item = items.get(row["parent_id"])
+            if parent_item:
+                parent_item.addChild(items[row["id"]])
+            else:
+                self.tree.addTopLevelItem(items[row["id"]])
+        self.tree.expandAll()
+        self.count_label = QLabel()
+        layout.addWidget(self.count_label)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.tree.itemChanged.connect(lambda _: self._update_count())
+        self._update_count()
+
+    def _update_count(self):
+        self.count_label.setText(f"已选择 {len(self.selected_collection_ids())} 个栏目")
+
+    def selected_collection_ids(self) -> list[int]:
+        return [
+            item.data(0, Qt.ItemDataRole.UserRole)
+            for item in self.collection_items
+            if item.checkState(0) == Qt.CheckState.Checked
+        ]
+
+
 class RootSettingsDialog(QDialog):
     def __init__(self, db: Database, parent=None):
         super().__init__(parent)
@@ -595,13 +1112,16 @@ class MainWindow(QMainWindow):
         self.owns_db = owns_db
         self.current_meta: dict | None = None
         self.current_group: tuple[int | None, str | None] = (None, None)
+        self.expanded_collections: set[int] = set()
+        self.expanded_notes: set[int] = set()
         self.setWindowTitle("AllConnect · 笔记来源连接器")
         self.resize(1520, 900)
         self.setMinimumSize(1100, 680)
         self._build_ui()
+        self._reload_collections()
         self._reload_groups()
         self._reload_sources()
-        self.show_overview()
+        self.show_collection_overview()
         if auto_refresh:
             QTimer.singleShot(0, self.refresh_all)
 
@@ -611,10 +1131,13 @@ class MainWindow(QMainWindow):
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.addToolBar(toolbar)
         for text, slot in (
+            ("新建栏目", self.create_collection),
+            ("栏目总览", self.show_collection_overview),
+            ("收起栏目", self.collapse_collection_graph),
             ("刷新索引", self.refresh_all),
             ("目录设置", self.open_root_settings),
             ("手动连接", self.add_link),
-            ("全局总览", self.show_overview),
+            ("来源总览", self.show_overview),
             ("适应画布", self._fit_graph),
         ):
             action = QAction(text, self)
@@ -626,6 +1149,7 @@ class MainWindow(QMainWindow):
         self.graph = GraphView()
         self.graph.node_selected.connect(self._inspect_meta)
         self.graph.node_activated.connect(self._activate_meta)
+        self.graph.node_toggled.connect(self._toggle_graph_node)
         splitter.addWidget(self.graph)
         splitter.addWidget(self._build_inspector())
         splitter.setSizes([310, 860, 350])
@@ -634,8 +1158,39 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("就绪")
 
     def _build_left_panel(self) -> QWidget:
-        tabs = QTabWidget()
-        tabs.setMinimumWidth(260)
+        self.left_tabs = QTabWidget()
+        self.left_tabs.setMinimumWidth(260)
+
+        collections_tab = QWidget()
+        collections_layout = QVBoxLayout(collections_tab)
+        collection_buttons = QHBoxLayout()
+        new_collection = QPushButton("新建顶层栏目")
+        new_collection.clicked.connect(self.create_collection)
+        collapse_collection = QPushButton("全部收起")
+        collapse_collection.clicked.connect(self.collapse_collection_graph)
+        collection_buttons.addWidget(new_collection)
+        collection_buttons.addWidget(collapse_collection)
+        collections_layout.addLayout(collection_buttons)
+        self.collection_tree = QTreeWidget()
+        self.collection_tree.setHeaderLabels(["栏目", "笔记"])
+        self.collection_tree.setColumnWidth(0, 205)
+        self.collection_tree.setColumnWidth(1, 48)
+        self.collection_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.collection_tree.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.collection_tree.setUniformRowHeights(True)
+        self.collection_tree.itemClicked.connect(self._collection_clicked)
+        self.collection_tree.itemExpanded.connect(
+            lambda item: self._collection_tree_toggled(item, True)
+        )
+        self.collection_tree.itemCollapsed.connect(
+            lambda item: self._collection_tree_toggled(item, False)
+        )
+        collections_layout.addWidget(self.collection_tree, 1)
+        hint = QLabel("单击中间画布的栏目或笔记节点，可以逐层展开或收起。")
+        hint.setWordWrap(True)
+        hint.setObjectName("notice")
+        collections_layout.addWidget(hint)
+        self.left_tabs.addTab(collections_tab, "栏目")
 
         notes_tab = QWidget()
         notes_layout = QVBoxLayout(notes_tab)
@@ -661,7 +1216,7 @@ class MainWindow(QMainWindow):
         notes_layout.addWidget(self.group_tree, 1)
         notes_layout.addWidget(QLabel("笔记"))
         notes_layout.addWidget(self.note_list, 2)
-        tabs.addTab(notes_tab, "笔记")
+        self.left_tabs.addTab(notes_tab, "笔记")
 
         sources_tab = QWidget()
         sources_layout = QVBoxLayout(sources_tab)
@@ -676,8 +1231,8 @@ class MainWindow(QMainWindow):
         self.source_list.itemDoubleClicked.connect(lambda item: self._open_meta(item.data(Qt.ItemDataRole.UserRole)))
         sources_layout.addWidget(self.source_search)
         sources_layout.addWidget(self.source_list, 1)
-        tabs.addTab(sources_tab, "已保存来源")
-        return tabs
+        self.left_tabs.addTab(sources_tab, "已保存来源")
+        return self.left_tabs
 
     def _build_inspector(self) -> QWidget:
         panel = QWidget()
@@ -708,19 +1263,37 @@ class MainWindow(QMainWindow):
 
         self.open_button = QPushButton("打开")
         self.link_button = QPushButton("手动建立连接")
+        self.edit_note_title_button = QPushButton("编辑笔记标题")
+        self.edit_note_collections_button = QPushButton("编辑 / 解除栏目归属")
         self.edit_source_button = QPushButton("编辑来源")
         self.delete_source_button = QPushButton("删除来源")
         self.edit_link_button = QPushButton("编辑当前连接")
         self.delete_link_button = QPushButton("解除当前连接")
+        self.new_child_collection_button = QPushButton("新建子栏目")
+        self.edit_collection_button = QPushButton("编辑栏目")
+        self.edit_collection_notes_button = QPushButton("编辑栏目笔记")
+        self.delete_collection_button = QPushButton("删除栏目")
         self.open_button.clicked.connect(self.open_current)
         self.link_button.clicked.connect(self.add_link)
+        self.edit_note_title_button.clicked.connect(self.edit_note_title)
+        self.edit_note_collections_button.clicked.connect(self.edit_note_collections)
         self.edit_source_button.clicked.connect(self.edit_source)
         self.delete_source_button.clicked.connect(self.delete_source)
         self.edit_link_button.clicked.connect(self.edit_link)
         self.delete_link_button.clicked.connect(self.delete_link)
+        self.new_child_collection_button.clicked.connect(self.create_child_collection)
+        self.edit_collection_button.clicked.connect(self.edit_collection)
+        self.edit_collection_notes_button.clicked.connect(self.edit_collection_notes)
+        self.delete_collection_button.clicked.connect(self.delete_collection)
         for button in (
             self.open_button,
             self.link_button,
+            self.edit_note_title_button,
+            self.edit_note_collections_button,
+            self.new_child_collection_button,
+            self.edit_collection_button,
+            self.edit_collection_notes_button,
+            self.delete_collection_button,
             self.edit_source_button,
             self.delete_source_button,
             self.edit_link_button,
@@ -742,19 +1315,262 @@ class MainWindow(QMainWindow):
             # ponytail: synchronous scans keep the app dependency-free; move to a worker only if real scans become slow.
             result = self.db.scan_notes()
             self.db.refresh_source_availability()
+            self._reload_collections()
             self._reload_groups()
             self._reload_sources()
-            self.show_overview()
+            self.show_collection_overview()
             counts = self.db.counts()
             self.statusBar().showMessage(
                 f"已索引 {result['scanned']} 篇笔记；"
                 f"已有 {counts['sources']} 个关联来源、{counts['links']} 条单篇连接、"
-                f"{counts['group_links']} 条目录整体连接"
+                f"{counts['group_links']} 条目录整体连接、{counts['collections']} 个栏目"
             )
         except Exception as error:
             QMessageBox.critical(self, "刷新失败", str(error))
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _reload_collections(self, selected_id: int | None = None):
+        self.collection_tree.blockSignals(True)
+        self.collection_tree.clear()
+        rows = self.db.list_collections()
+        items: dict[int, QTreeWidgetItem] = {}
+        for row in rows:
+            item = QTreeWidgetItem([row["name"], str(row["note_count"])])
+            item.setData(
+                0,
+                Qt.ItemDataRole.UserRole,
+                {"kind": "collection", "id": row["id"]},
+            )
+            detail = row["description"] or (
+                f"{row['child_count']} 个子栏目 · {row['note_count']} 篇直接笔记"
+            )
+            item.setToolTip(0, detail)
+            items[row["id"]] = item
+        for row in rows:
+            item = items[row["id"]]
+            parent_item = items.get(row["parent_id"])
+            if parent_item:
+                parent_item.addChild(item)
+            else:
+                self.collection_tree.addTopLevelItem(item)
+        for collection_id, item in items.items():
+            item.setExpanded(collection_id in self.expanded_collections)
+        if selected_id in items:
+            self.collection_tree.setCurrentItem(items[selected_id])
+        self.collection_tree.blockSignals(False)
+        self.collection_items = items
+
+    def _sync_collection_tree(self):
+        if not hasattr(self, "collection_items"):
+            return
+        self.collection_tree.blockSignals(True)
+        for collection_id, item in self.collection_items.items():
+            item.setExpanded(collection_id in self.expanded_collections)
+        self.collection_tree.blockSignals(False)
+
+    def _collection_tree_toggled(self, item: QTreeWidgetItem, expanded: bool):
+        meta = item.data(0, Qt.ItemDataRole.UserRole) or {}
+        collection_id = meta.get("id")
+        if collection_id is None:
+            return
+        if expanded:
+            self.expanded_collections.add(collection_id)
+        else:
+            self.expanded_collections.discard(collection_id)
+        self._render_collection_graph()
+
+    def _collection_clicked(self, item: QTreeWidgetItem):
+        meta = item.data(0, Qt.ItemDataRole.UserRole)
+        if meta:
+            self._render_collection_graph()
+            self.graph.focus_node(meta)
+            self._inspect_meta(meta)
+
+    def _render_collection_graph(self):
+        data = self.db.collection_graph(
+            self.expanded_collections, self.expanded_notes, GRAPH_LIMIT
+        )
+        self.graph.render_collection_graph(data)
+        count = len(data["collections"]) + len(data["notes"]) + len(data["sources"])
+        message = f"栏目画布显示 {count} 个节点；单击带 ▶/▼ 的节点可展开或收起"
+        if data["truncated"]:
+            message += f"；最多显示 {GRAPH_LIMIT} 个节点，请收起部分栏目"
+        self.statusBar().showMessage(message)
+        return data
+
+    def show_collection_overview(self):
+        self.current_group = (None, None)
+        self.current_meta = None
+        self.left_tabs.setCurrentIndex(0)
+        self._render_collection_graph()
+        self._clear_inspector("栏目总览")
+
+    def collapse_collection_graph(self):
+        self.expanded_collections.clear()
+        self.expanded_notes.clear()
+        self._sync_collection_tree()
+        self.show_collection_overview()
+
+    def _toggle_graph_node(self, meta: dict):
+        if meta.get("kind") == "collection":
+            target = self.expanded_collections
+        elif meta.get("kind") == "note":
+            target = self.expanded_notes
+        else:
+            return
+        item_id = meta["id"]
+        if item_id in target:
+            target.remove(item_id)
+        else:
+            target.add(item_id)
+        self._sync_collection_tree()
+        self._render_collection_graph()
+        self.graph.focus_node(meta, reveal_next=meta["id"] in target)
+        self._inspect_meta(meta)
+
+    def create_collection(self):
+        dialog = CollectionDialog(self.db, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            name, description, parent_id = dialog.values()
+            collection_id = self.db.save_collection(name, description, parent_id)
+        except ValueError as error:
+            QMessageBox.warning(self, "无法保存", str(error))
+            return
+        self._reload_collections(collection_id)
+        self._render_collection_graph()
+        self._inspect_meta({"kind": "collection", "id": collection_id})
+
+    def create_child_collection(self):
+        meta = self.current_meta or {}
+        if meta.get("kind") != "collection":
+            QMessageBox.information(self, "请选择栏目", "请先选择一个父栏目。")
+            return
+        parent_id = meta["id"]
+        dialog = CollectionDialog(self.db, self, default_parent_id=parent_id)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            name, description, selected_parent = dialog.values()
+            collection_id = self.db.save_collection(name, description, selected_parent)
+        except ValueError as error:
+            QMessageBox.warning(self, "无法保存", str(error))
+            return
+        self.expanded_collections.add(parent_id)
+        self._reload_collections(collection_id)
+        self._render_collection_graph()
+        self._inspect_meta({"kind": "collection", "id": collection_id})
+
+    def edit_collection(self):
+        meta = self.current_meta or {}
+        if meta.get("kind") != "collection":
+            return
+        collection = self.db.get_collection(meta["id"])
+        if not collection:
+            return
+        dialog = CollectionDialog(self.db, self, collection=collection)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            name, description, parent_id = dialog.values()
+            self.db.save_collection(name, description, parent_id, collection["id"])
+        except ValueError as error:
+            QMessageBox.warning(self, "无法保存", str(error))
+            return
+        self._reload_collections(collection["id"])
+        self._render_collection_graph()
+        self._inspect_meta({"kind": "collection", "id": collection["id"]})
+
+    def edit_collection_notes(self):
+        meta = self.current_meta or {}
+        if meta.get("kind") != "collection":
+            return
+        collection = self.db.get_collection(meta["id"])
+        if not collection:
+            return
+        dialog = CollectionNotesDialog(self.db, collection, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            self.db.set_collection_notes(collection["id"], dialog.selected_note_ids())
+        except ValueError as error:
+            QMessageBox.warning(self, "无法保存", str(error))
+            return
+        self.expanded_collections.add(collection["id"])
+        self._reload_collections(collection["id"])
+        self._render_collection_graph()
+        self._inspect_meta({"kind": "collection", "id": collection["id"]})
+
+    def edit_note_title(self):
+        meta = self.current_meta or {}
+        if meta.get("kind") != "note":
+            return
+        note = self.db.get_note(meta["id"])
+        if not note:
+            return
+        dialog = NoteTitleDialog(note, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            self.db.update_note_title(note["id"], dialog.value())
+        except ValueError as error:
+            QMessageBox.warning(self, "无法保存", str(error))
+            return
+        self._refresh_note_after_edit(note["id"])
+
+    def edit_note_collections(self):
+        meta = self.current_meta or {}
+        if meta.get("kind") != "note":
+            return
+        note = self.db.get_note(meta["id"])
+        if not note:
+            return
+        dialog = NoteCollectionsDialog(self.db, note, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            self.db.set_note_collections(note["id"], dialog.selected_collection_ids())
+        except ValueError as error:
+            QMessageBox.warning(self, "无法保存", str(error))
+            return
+        self._refresh_note_after_edit(note["id"])
+
+    def _refresh_note_after_edit(self, note_id: int):
+        self._reload_collections()
+        if self.left_tabs.currentIndex() == 0:
+            self._render_collection_graph()
+            self.graph.focus_node({"kind": "note", "id": note_id})
+            self._inspect_meta({"kind": "note", "id": note_id})
+        else:
+            self._load_group_or_search()
+            self._show_note_focus(note_id)
+
+    def delete_collection(self):
+        meta = self.current_meta or {}
+        if meta.get("kind") != "collection":
+            return
+        collection = self.db.get_collection(meta["id"])
+        if not collection:
+            return
+        message = (
+            f"确定删除栏目“{collection['name']}”吗？\n\n"
+            f"{collection['child_count']} 个子栏目会提升到上一级；"
+            f"{collection['note_count']} 条笔记归属会解除。\n"
+            "Markdown、来源、笔记—来源连接和实际文件都不会被删除。"
+        )
+        if QMessageBox.question(self, "删除栏目", message) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.db.delete_collection(collection["id"])
+        except ValueError as error:
+            QMessageBox.warning(self, "无法删除", str(error))
+            return
+        self.expanded_collections.discard(collection["id"])
+        self.current_meta = None
+        self._reload_collections()
+        self.show_collection_overview()
 
     def _reload_groups(self):
         self.group_tree.clear()
@@ -941,7 +1757,19 @@ class MainWindow(QMainWindow):
                 if meta.get("link_kind") == "group"
                 else self.db.get_link(meta["link_id"])
             )
-        if kind == "group":
+        if kind == "collection":
+            collection = self.db.get_collection(meta["id"])
+            if not collection:
+                return
+            self.detail_title.setText(collection["name"])
+            self.detail_kind.setText(
+                f"栏目 · {collection['child_count']} 个子栏目 · "
+                f"{collection['note_count']} 篇直接笔记"
+            )
+            self.detail_location.setText(collection["path"])
+            self.detail_locator.setText("—")
+            self.detail_note.setPlainText(collection["description"])
+        elif kind == "group":
             group = self.db.get_group(meta["root_id"], meta["group_name"])
             if not group:
                 return
@@ -961,7 +1789,21 @@ class MainWindow(QMainWindow):
             self.detail_kind.setText("Markdown 笔记" if note["available"] else "Markdown 笔记 · 文件不可用")
             self.detail_location.setText(note["path"])
             self.detail_locator.setText(link["locator"] if link and link["locator"] else "—")
-            self.detail_note.setPlainText(link["comment"] if link else "")
+            memberships = self.db.collections_for_note(note["id"])
+            membership_text = "所属栏目：" + "、".join(
+                self.db.get_collection(row["id"])["path"] for row in memberships
+            ) if memberships else ""
+            comment = link["comment"] if link else ""
+            connection_hint = (
+                "展开笔记后选择来源节点，可编辑或解除对应连接。"
+                if self.db.links_for_note(note["id"])
+                else ""
+            )
+            self.detail_note.setPlainText(
+                "\n\n".join(
+                    part for part in (membership_text, comment, connection_hint) if part
+                )
+            )
         elif kind == "source":
             source = self.db.get_source(meta["id"])
             if not source:
@@ -990,13 +1832,21 @@ class MainWindow(QMainWindow):
         self.open_button.setVisible(kind in {"note", "source", "group"})
         self.link_button.setVisible(kind == "note" or (kind == "group" and meta.get("group_name") is not None))
         self.link_button.setText("手动建立整体连接" if kind == "group" else "手动建立连接")
+        self.edit_note_title_button.setVisible(kind == "note")
+        self.edit_note_collections_button.setVisible(kind == "note")
+        self.new_child_collection_button.setVisible(kind == "collection")
+        self.edit_collection_button.setVisible(kind == "collection")
+        self.edit_collection_notes_button.setVisible(kind == "collection")
+        self.delete_collection_button.setVisible(kind == "collection")
         self.edit_source_button.setVisible(kind == "source")
         self.delete_source_button.setVisible(kind == "source")
         self.edit_link_button.setVisible(bool(meta.get("link_id")))
         self.delete_link_button.setVisible(bool(meta.get("link_id")))
 
     def _activate_meta(self, meta: dict):
-        if meta["kind"] == "group":
+        if meta["kind"] == "collection":
+            self._inspect_meta(meta)
+        elif meta["kind"] == "group":
             self.current_group = (meta["root_id"], meta["group_name"])
             self.note_search.blockSignals(True)
             self.note_search.clear()

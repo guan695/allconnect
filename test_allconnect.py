@@ -36,16 +36,29 @@ class AllConnectCoreTests(unittest.TestCase):
         candidates = self.db.scan_source_candidates()
 
         self.assertEqual(result["scanned"], 2)
-        self.assertEqual(markdown_title(first), "向量空间")
-        self.assertEqual(markdown_title(second), "中文编码")
+        self.assertEqual(markdown_title(first), "线性代数")
+        self.assertEqual(markdown_title(second), "编码测试")
         self.assertEqual([item.title for item in candidates], ["论文 A"])
         self.assertEqual(
             self.db.counts(),
-            {"notes": 2, "sources": 0, "links": 0, "group_links": 0},
+            {
+                "notes": 2,
+                "sources": 0,
+                "links": 0,
+                "group_links": 0,
+                "collections": 0,
+                "collection_notes": 0,
+            },
         )
         self.assertEqual(self.db.bounded_graph([row["id"] for row in self.db.list_notes()])["notes"], [])
 
-        note = self.db.list_notes(query="向量")[0]
+        note = self.db.list_notes(query="线性")[0]
+        self.assertEqual(note["title"], "线性代数")
+        self.db.update_note_title(note["id"], "向量空间")
+        self.db.scan_notes()
+        self.assertEqual(self.db.get_note(note["id"])["title"], "向量空间")
+        self.db.update_note_title(note["id"], "")
+        self.assertEqual(self.db.get_note(note["id"])["title"], "线性代数")
         source_id, link_id = self.db.save_link_with_source(
             note["id"], str(pdf), "论文 A", "来源备注", "第 12 页", "支持该结论"
         )
@@ -172,9 +185,102 @@ class AllConnectCoreTests(unittest.TestCase):
         connection.close()
 
         migrated = Database(legacy_path)
-        self.assertEqual(migrated.conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(migrated.conn.execute("PRAGMA user_version").fetchone()[0], 4)
         self.assertEqual(migrated.counts()["group_links"], 0)
+        self.assertEqual(migrated.counts()["collections"], 0)
         migrated.close()
+
+    def test_v2_database_adds_empty_collections_without_losing_notes(self):
+        legacy_path = self.base / "v2.sqlite3"
+        legacy = Database(legacy_path)
+        root = self.base / "legacy-notes"
+        root.mkdir()
+        (root / "保留.md").write_text("# 保留", encoding="utf-8")
+        legacy.add_root(root, "note")
+        legacy.scan_notes()
+        legacy.close()
+        connection = sqlite3.connect(legacy_path)
+        connection.execute("DROP TABLE collection_notes")
+        connection.execute("DROP TABLE collections")
+        connection.execute("PRAGMA user_version = 2")
+        connection.commit()
+        connection.close()
+
+        migrated = Database(legacy_path)
+        self.assertEqual(migrated.conn.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual([row["title"] for row in migrated.list_notes()], ["保留"])
+        self.assertEqual(migrated.counts()["collections"], 0)
+        self.assertEqual(migrated.counts()["collection_notes"], 0)
+        migrated.close()
+
+    def test_collection_hierarchy_membership_and_graph_are_editable(self):
+        note_root = self.base / "研究笔记"
+        note_root.mkdir()
+        paths = []
+        for name in ("Koopman", "ESO", "LQR"):
+            path = note_root / f"{name}.md"
+            path.write_text(f"# {name}", encoding="utf-8")
+            paths.append(path)
+        self.db.add_root(note_root, "note")
+        self.db.scan_notes()
+        notes = {row["title"]: row for row in self.db.list_notes()}
+
+        thesis = self.db.save_collection("硕士论文研究", "论文研究总栏目")
+        koopman = self.db.save_collection("Koopman", parent_id=thesis)
+        eso = self.db.save_collection("ESO", parent_id=thesis)
+        lqr = self.db.save_collection("LQR", parent_id=thesis)
+        dmd = self.db.save_collection("DMD", parent_id=koopman)
+        self.db.set_collection_notes(
+            koopman, [notes["Koopman"]["id"], notes["LQR"]["id"]]
+        )
+        self.db.set_collection_notes(dmd, [notes["Koopman"]["id"]])
+        self.db.set_note_collections(notes["LQR"]["id"], [eso, lqr])
+        self.assertEqual(
+            {row["id"] for row in self.db.collections_for_note(notes["LQR"]["id"])},
+            {eso, lqr},
+        )
+        self.db.set_note_collections(notes["LQR"]["id"], [koopman])
+        self.assertEqual(self.db.get_collection(dmd)["path"], "硕士论文研究 / Koopman / DMD")
+        self.assertEqual(len(self.db.collections_for_note(notes["Koopman"]["id"])), 2)
+
+        collapsed = self.db.collection_graph()
+        self.assertEqual([row["name"] for row in collapsed["collections"]], ["硕士论文研究"])
+        self.assertEqual(collapsed["notes"], [])
+        first_level = self.db.collection_graph({thesis})
+        self.assertEqual(
+            {row["name"] for row in first_level["collections"]},
+            {"硕士论文研究", "Koopman", "ESO", "LQR"},
+        )
+        expanded = self.db.collection_graph({thesis, koopman})
+        self.assertEqual({row["title"] for row in expanded["notes"]}, {"Koopman", "LQR"})
+        self.assertEqual(expanded["sources"], [])
+
+        source_file = self.base / "Koopman来源.pdf"
+        source_file.write_bytes(b"%PDF")
+        source_id, link_id = self.db.save_link_with_source(
+            notes["Koopman"]["id"], str(source_file), "Koopman来源", "", "", ""
+        )
+        with_source = self.db.collection_graph(
+            {thesis, koopman}, {notes["Koopman"]["id"]}
+        )
+        self.assertEqual([row["id"] for row in with_source["sources"]], [source_id])
+        self.assertEqual(with_source["sources"][0]["link_id"], link_id)
+        self.assertEqual(with_source["sources"][0]["graph_id"], link_id)
+
+        self.db.save_collection("LQR控制", parent_id=eso, collection_id=lqr)
+        self.assertEqual(self.db.get_collection(lqr)["path"], "硕士论文研究 / ESO / LQR控制")
+        with self.assertRaises(ValueError):
+            self.db.save_collection("硕士论文研究", parent_id=koopman, collection_id=thesis)
+
+        self.db.delete_collection(koopman)
+        self.assertEqual(self.db.get_collection(dmd)["parent_id"], thesis)
+        self.assertEqual(self.db.collection_note_ids(dmd), {notes["Koopman"]["id"]})
+        self.assertEqual(self.db.collections_for_note(notes["LQR"]["id"]), [])
+        self.assertTrue(all(path.is_file() for path in paths))
+        self.assertTrue(source_file.is_file())
+        before = self.db.counts().copy()
+        self.db.scan_notes()
+        self.assertEqual(self.db.counts(), before, "刷新索引不得改变栏目或手工归属")
 
     def test_two_thousand_nodes_are_bounded(self):
         root = self.base / "large"
@@ -211,7 +317,14 @@ class AllConnectCoreTests(unittest.TestCase):
         graph = self.db.bounded_graph(note_ids, 150)
         self.assertEqual(
             self.db.counts(),
-            {"notes": 1000, "sources": 1000, "links": 1000, "group_links": 0},
+            {
+                "notes": 1000,
+                "sources": 1000,
+                "links": 1000,
+                "group_links": 0,
+                "collections": 0,
+                "collection_notes": 0,
+            },
         )
         self.assertLessEqual(len(graph["notes"]) + len(graph["sources"]), 150)
         self.assertTrue(graph["truncated"])
@@ -256,8 +369,116 @@ class AllConnectCoreTests(unittest.TestCase):
         child_item = root_item.child(0)
         window._group_clicked(child_item)
         self.assertEqual(window.note_list.count(), 1)
-        self.assertEqual(window.note_list.item(0).text(), "A")
+        self.assertEqual(window.note_list.item(0).text(), "a")
         window.close()
+        app.processEvents()
+
+    @unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 尚未安装")
+    def test_collection_canvas_expands_and_collapses_one_level(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from allconnect import MIN_GRAPH_SCALE, MainWindow, NodeItem
+
+        root_id = self.db.save_collection("硕士论文研究")
+        koopman_id = self.db.save_collection("Koopman", parent_id=root_id)
+        note_root = self.base / "笔记"
+        note_root.mkdir()
+        note_path = note_root / "Koopman_ESO_SMC.md"
+        note_path.write_text("# ESO", encoding="utf-8")
+        self.db.add_root(note_root, "note")
+        self.db.scan_notes()
+        note = self.db.list_notes()[0]
+        self.db.set_collection_notes(koopman_id, [note["id"]])
+        source_path = self.base / "2023_Koopman-ESO-SMC.pdf"
+        source_path.write_bytes(b"%PDF")
+        _, link_id = self.db.save_link_with_source(
+            note["id"], str(source_path), source_path.stem, "", "", ""
+        )
+        app = QApplication.instance() or QApplication([])
+        window = MainWindow(self.db, auto_refresh=False, owns_db=False)
+        self.assertFalse(window.collection_tree.topLevelItem(0).isExpanded())
+        initial_nodes = [
+            item for item in window.graph.graph_scene.items() if isinstance(item, NodeItem)
+        ]
+        self.assertEqual(len(initial_nodes), 1)
+        window._toggle_graph_node({"kind": "collection", "id": root_id})
+        expanded_nodes = [
+            item for item in window.graph.graph_scene.items() if isinstance(item, NodeItem)
+        ]
+        self.assertEqual(len(expanded_nodes), 2)
+        self.assertTrue(window.collection_tree.topLevelItem(0).isExpanded())
+        window._toggle_graph_node({"kind": "collection", "id": root_id})
+        collapsed_nodes = [
+            item for item in window.graph.graph_scene.items() if isinstance(item, NodeItem)
+        ]
+        self.assertEqual(len(collapsed_nodes), 1)
+
+        window._toggle_graph_node({"kind": "collection", "id": root_id})
+        window._toggle_graph_node({"kind": "collection", "id": koopman_id})
+        window._toggle_graph_node({"kind": "note", "id": note["id"]})
+        source_node = next(
+            item
+            for item in window.graph.graph_scene.items()
+            if isinstance(item, NodeItem) and item.meta.get("kind") == "source"
+        )
+        self.assertEqual(source_node.meta["link_id"], link_id)
+        window._inspect_meta(source_node.meta)
+        self.assertFalse(window.edit_link_button.isHidden())
+        self.assertFalse(window.delete_link_button.isHidden())
+        self.assertGreaterEqual(window.graph.transform().m11(), MIN_GRAPH_SCALE)
+
+        window._inspect_meta({"kind": "note", "id": note["id"]})
+        self.assertEqual(window.detail_title.text(), "Koopman_ESO_SMC")
+        self.assertFalse(window.edit_note_title_button.isHidden())
+        self.assertFalse(window.edit_note_collections_button.isHidden())
+        window.close()
+        app.processEvents()
+
+    @unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 尚未安装")
+    def test_collection_notes_dialog_previews_local_folder_tree(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from allconnect import CollectionNotesDialog
+
+        root = self.base / "notes"
+        koopman_dir = root / "硕士论文研究" / "Koopman"
+        eso_dir = root / "硕士论文研究" / "ESO"
+        koopman_dir.mkdir(parents=True)
+        eso_dir.mkdir(parents=True)
+        (koopman_dir / "算子理论.md").write_text("# Koopman 算子", encoding="utf-8")
+        (eso_dir / "观测器.md").write_text("# ESO", encoding="utf-8")
+        self.db.add_root(root, "note")
+        self.db.scan_notes()
+        collection_id = self.db.save_collection("Koopman")
+        koopman_note = self.db.list_notes(query="算子")[0]
+        self.db.set_collection_notes(collection_id, [koopman_note["id"]])
+
+        app = QApplication.instance() or QApplication([])
+        dialog = CollectionNotesDialog(
+            self.db, self.db.get_collection(collection_id)
+        )
+        self.assertFalse(hasattr(dialog, "listing"), "栏目笔记选择器不得继续使用扁平列表")
+        self.assertEqual(dialog.tree.topLevelItemCount(), 1)
+        root_item = dialog.tree.topLevelItem(0)
+        self.assertEqual(root_item.text(0), "notes")
+        self.assertEqual(root_item.text(1), "2 篇")
+        self.assertTrue(root_item.isExpanded())
+        self.assertEqual(len(dialog.note_items), 2)
+        self.assertEqual(dialog.selected_note_ids(), [koopman_note["id"]])
+        selected_item = next(
+            item
+            for item in dialog.note_items
+            if item.data(0, Qt.ItemDataRole.UserRole)["id"] == koopman_note["id"]
+        )
+        self.assertEqual(selected_item.text(0), "算子理论.md")
+        self.assertTrue(selected_item.parent().isExpanded())
+
+        dialog.search.setText("ESO")
+        app.processEvents()
+        visible_files = [item.text(0) for item in dialog.note_items if not item.isHidden()]
+        self.assertEqual(visible_files, ["观测器.md"])
+        dialog.close()
         app.processEvents()
 
 

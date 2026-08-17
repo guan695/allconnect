@@ -41,23 +41,6 @@ def file_identity(path: Path) -> str:
 
 
 def markdown_title(path: Path) -> str:
-    heading = re.compile(r"^\s*#\s+(.+?)\s*#*\s*$")
-    for encoding in ("utf-8-sig", "gb18030"):
-        try:
-            with path.open("r", encoding=encoding) as handle:
-                for index, line in enumerate(handle):
-                    if index >= 200:
-                        break
-                    match = heading.match(line.rstrip("\r\n"))
-                    if match:
-                        title = match.group(1).strip()
-                        title = re.sub(r"^[*_`~]+|[*_`~]+$", "", title).strip()
-                        return re.sub(r"\s+", " ", title) or path.stem
-            break
-        except UnicodeDecodeError:
-            continue
-        except OSError:
-            break
     return path.stem
 
 
@@ -113,6 +96,7 @@ class Database:
                 path TEXT NOT NULL,
                 path_key TEXT NOT NULL UNIQUE,
                 title TEXT NOT NULL,
+                custom_title TEXT NOT NULL DEFAULT '',
                 file_key TEXT NOT NULL DEFAULT '',
                 group_name TEXT NOT NULL DEFAULT '（根目录）',
                 modified_ns INTEGER NOT NULL DEFAULT 0,
@@ -154,15 +138,46 @@ class Database:
                 UNIQUE(root_id, group_name, source_id)
             );
 
+            CREATE TABLE IF NOT EXISTS collections (
+                id INTEGER PRIMARY KEY,
+                parent_id INTEGER REFERENCES collections(id) ON DELETE SET NULL,
+                name TEXT NOT NULL CHECK (trim(name) <> ''),
+                description TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS collection_notes (
+                collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(collection_id, note_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_notes_root_group
             ON notes(root_id, group_name);
             CREATE INDEX IF NOT EXISTS idx_links_source
             ON links(source_id);
             CREATE INDEX IF NOT EXISTS idx_group_links_source
             ON group_links(source_id);
-            PRAGMA user_version = 2;
+            CREATE INDEX IF NOT EXISTS idx_collections_parent
+            ON collections(parent_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_root_name
+            ON collections(name COLLATE NOCASE) WHERE parent_id IS NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_sibling_name
+            ON collections(parent_id, name COLLATE NOCASE) WHERE parent_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_collection_notes_note
+            ON collection_notes(note_id);
+            PRAGMA user_version = 4;
             """
         )
+        note_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(notes)").fetchall()
+        }
+        if "custom_title" not in note_columns:
+            self.conn.execute(
+                "ALTER TABLE notes ADD COLUMN custom_title TEXT NOT NULL DEFAULT ''"
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -393,6 +408,280 @@ class Database:
                 weights[(left, right)] += 1
         return [(left, right, count) for (left, right), count in weights.items()]
 
+    def list_collections(self) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM collections child WHERE child.parent_id=c.id)
+                       AS child_count,
+                   (SELECT COUNT(*) FROM collection_notes cn WHERE cn.collection_id=c.id)
+                       AS note_count
+            FROM collections c
+            ORDER BY c.name COLLATE NOCASE, c.id
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_collection(self, collection_id: int) -> dict | None:
+        row = self.conn.execute(
+            """
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM collections child WHERE child.parent_id=c.id)
+                       AS child_count,
+                   (SELECT COUNT(*) FROM collection_notes cn WHERE cn.collection_id=c.id)
+                       AS note_count
+            FROM collections c WHERE c.id=?
+            """,
+            (collection_id,),
+        ).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        ancestry = self.conn.execute(
+            """
+            WITH RECURSIVE ancestors(id, parent_id, name, depth) AS (
+                SELECT id, parent_id, name, 0 FROM collections WHERE id=?
+                UNION ALL
+                SELECT c.id, c.parent_id, c.name, a.depth + 1
+                FROM collections c JOIN ancestors a ON c.id=a.parent_id
+            )
+            SELECT name FROM ancestors ORDER BY depth DESC
+            """,
+            (collection_id,),
+        ).fetchall()
+        result["path"] = " / ".join(item["name"] for item in ancestry)
+        return result
+
+    def save_collection(
+        self,
+        name: str,
+        description: str = "",
+        parent_id: int | None = None,
+        collection_id: int | None = None,
+    ) -> int:
+        name = name.strip()
+        if not name:
+            raise ValueError("栏目名称不能为空。")
+        if parent_id is not None and not self.get_collection(parent_id):
+            raise ValueError("父栏目不存在。")
+        if collection_id is not None:
+            if not self.get_collection(collection_id):
+                raise ValueError("栏目不存在。")
+            if parent_id == collection_id:
+                raise ValueError("栏目不能成为自己的父栏目。")
+            if parent_id is not None:
+                creates_cycle = self.conn.execute(
+                    """
+                    WITH RECURSIVE descendants(id) AS (
+                        SELECT id FROM collections WHERE parent_id=?
+                        UNION ALL
+                        SELECT c.id FROM collections c
+                        JOIN descendants d ON c.parent_id=d.id
+                    )
+                    SELECT 1 FROM descendants WHERE id=? LIMIT 1
+                    """,
+                    (collection_id, parent_id),
+                ).fetchone()
+                if creates_cycle:
+                    raise ValueError("不能把栏目移动到自己的子栏目中。")
+        stamp = now_text()
+        try:
+            with self.conn:
+                if collection_id is None:
+                    collection_id = self.conn.execute(
+                        """
+                        INSERT INTO collections(parent_id, name, description, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (parent_id, name, description.strip(), stamp, stamp),
+                    ).lastrowid
+                else:
+                    self.conn.execute(
+                        """
+                        UPDATE collections
+                        SET parent_id=?, name=?, description=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (parent_id, name, description.strip(), stamp, collection_id),
+                    )
+        except sqlite3.IntegrityError as error:
+            raise ValueError("同一级中已经存在同名栏目。") from error
+        return int(collection_id)
+
+    def delete_collection(self, collection_id: int) -> None:
+        collection = self.get_collection(collection_id)
+        if not collection:
+            return
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE collections SET parent_id=? WHERE parent_id=?",
+                    (collection["parent_id"], collection_id),
+                )
+                self.conn.execute("DELETE FROM collections WHERE id=?", (collection_id,))
+        except sqlite3.IntegrityError as error:
+            raise ValueError("上一级已有与子栏目同名的栏目，请先移动或重命名子栏目。") from error
+
+    def collection_note_ids(self, collection_id: int) -> set[int]:
+        return {
+            row["note_id"]
+            for row in self.conn.execute(
+                "SELECT note_id FROM collection_notes WHERE collection_id=?",
+                (collection_id,),
+            ).fetchall()
+        }
+
+    def set_collection_notes(self, collection_id: int, note_ids: list[int]) -> None:
+        if not self.get_collection(collection_id):
+            raise ValueError("栏目不存在。")
+        unique_ids = sorted({int(note_id) for note_id in note_ids})
+        stamp = now_text()
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM collection_notes WHERE collection_id=?", (collection_id,)
+                )
+                self.conn.executemany(
+                    """
+                    INSERT INTO collection_notes(collection_id, note_id, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    [(collection_id, note_id, stamp) for note_id in unique_ids],
+                )
+        except sqlite3.IntegrityError as error:
+            raise ValueError("部分笔记已经不存在，请刷新索引后重试。") from error
+
+    def collections_for_note(self, note_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT c.* FROM collection_notes cn
+            JOIN collections c ON c.id=cn.collection_id
+            WHERE cn.note_id=? ORDER BY c.name COLLATE NOCASE
+            """,
+            (note_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_note_collections(self, note_id: int, collection_ids: list[int]) -> None:
+        if not self.get_note(note_id):
+            raise ValueError("笔记不存在。")
+        unique_ids = sorted({int(collection_id) for collection_id in collection_ids})
+        stamp = now_text()
+        try:
+            with self.conn:
+                self.conn.execute("DELETE FROM collection_notes WHERE note_id=?", (note_id,))
+                self.conn.executemany(
+                    """
+                    INSERT INTO collection_notes(collection_id, note_id, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    [(collection_id, note_id, stamp) for collection_id in unique_ids],
+                )
+        except sqlite3.IntegrityError as error:
+            raise ValueError("部分栏目已经不存在，请刷新后重试。") from error
+
+    def collection_graph(
+        self,
+        expanded_collections: set[int] | None = None,
+        expanded_notes: set[int] | None = None,
+        limit: int = 150,
+    ) -> dict:
+        expanded_collections = {int(value) for value in (expanded_collections or set())}
+        expanded_notes = {int(value) for value in (expanded_notes or set())}
+        collection_rows = self.list_collections()
+        children: dict[int | None, list[dict]] = defaultdict(list)
+        for row in collection_rows:
+            children[row["parent_id"]].append(row)
+
+        membership_rows = self.conn.execute(
+            """
+            SELECT cn.collection_id, n.id, n.title, n.custom_title, n.path, n.available,
+                   (SELECT COUNT(*) FROM links l WHERE l.note_id=n.id) AS source_count
+            FROM collection_notes cn JOIN notes n ON n.id=cn.note_id
+            ORDER BY COALESCE(NULLIF(n.custom_title, ''), n.title) COLLATE NOCASE, n.id
+            """
+        ).fetchall()
+        members: dict[int, list[dict]] = defaultdict(list)
+        for row in membership_rows:
+            note = dict(row)
+            note["title"] = note["custom_title"] or note["title"]
+            members[row["collection_id"]].append(note)
+
+        collections: list[dict] = []
+        notes: dict[int, dict] = {}
+        sources: dict[int, dict] = {}
+        edges: list[tuple[str, int, str, int]] = []
+        truncated = False
+
+        def node_count() -> int:
+            return len(collections) + len(notes) + len(sources)
+
+        def add_collection(row: dict, level: int, parent_id: int | None = None) -> None:
+            nonlocal truncated
+            if node_count() >= limit:
+                truncated = True
+                return
+            item = dict(row)
+            item["level"] = level
+            item["expanded"] = item["id"] in expanded_collections
+            collections.append(item)
+            if parent_id is not None:
+                edges.append(("collection", parent_id, "collection", item["id"]))
+            if not item["expanded"]:
+                return
+            for child in children.get(item["id"], []):
+                add_collection(child, level + 1, item["id"])
+            for note in members.get(item["id"], []):
+                note_id = note["id"]
+                if note_id not in notes:
+                    if node_count() >= limit:
+                        truncated = True
+                        continue
+                    notes[note_id] = {**note, "level": level + 1}
+                else:
+                    notes[note_id]["level"] = max(notes[note_id]["level"], level + 1)
+                edges.append(("collection", item["id"], "note", note_id))
+
+        for root in children.get(None, []):
+            add_collection(root, 0)
+
+        visible_expanded_notes = sorted(expanded_notes.intersection(notes))
+        for note in notes.values():
+            note["expanded"] = note["id"] in expanded_notes
+        if visible_expanded_notes:
+            placeholders = ",".join("?" for _ in visible_expanded_notes)
+            link_rows = self.conn.execute(
+                f"""
+                SELECT l.id AS link_id, l.note_id, s.id AS source_id,
+                       s.kind, s.location, s.title, s.available
+                FROM links l JOIN sources s ON s.id=l.source_id
+                WHERE l.note_id IN ({placeholders})
+                ORDER BY s.title COLLATE NOCASE, s.id
+                """,
+                visible_expanded_notes,
+            ).fetchall()
+            for row in link_rows:
+                note_id = row["note_id"]
+                link_id = row["link_id"]
+                if node_count() >= limit:
+                    truncated = True
+                    continue
+                sources[link_id] = {
+                    **dict(row),
+                    "id": row["source_id"],
+                    "graph_id": link_id,
+                    "level": notes[note_id]["level"] + 1,
+                }
+                edges.append(("note", note_id, "source", link_id))
+
+        return {
+            "collections": collections,
+            "notes": list(notes.values()),
+            "sources": list(sources.values()),
+            "edges": edges,
+            "truncated": truncated,
+        }
+
     def list_notes(
         self,
         query: str = "",
@@ -403,9 +692,9 @@ class Database:
         clauses = ["r.enabled=1", "r.role='note'"]
         params: list[object] = []
         if query.strip():
-            clauses.append("(n.title LIKE ? OR n.path LIKE ?)")
+            clauses.append("(n.title LIKE ? OR n.custom_title LIKE ? OR n.path LIKE ?)")
             term = f"%{query.strip()}%"
-            params.extend((term, term))
+            params.extend((term, term, term))
         if root_id is not None:
             clauses.append("n.root_id=?")
             params.append(root_id)
@@ -413,17 +702,17 @@ class Database:
             clauses.append("n.group_name=?")
             params.append(group_name)
         params.append(limit)
-        return list(
-            self.conn.execute(
+        rows = self.conn.execute(
                 f"""
                 SELECT n.* FROM notes n JOIN roots r ON r.id=n.root_id
                 WHERE {' AND '.join(clauses)}
-                ORDER BY n.available DESC, n.title COLLATE NOCASE
+                ORDER BY n.available DESC,
+                         COALESCE(NULLIF(n.custom_title, ''), n.title) COLLATE NOCASE
                 LIMIT ?
                 """,
                 params,
-            )
-        )
+            ).fetchall()
+        return [self._display_note(row) for row in rows]
 
     def list_sources(self, query: str = "", limit: int = 5000) -> list[sqlite3.Row]:
         params: list[object] = []
@@ -440,8 +729,28 @@ class Database:
             )
         )
 
-    def get_note(self, note_id: int) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM notes WHERE id=?", (note_id,)).fetchone()
+    @staticmethod
+    def _display_note(row: sqlite3.Row) -> dict:
+        note = dict(row)
+        note["default_title"] = note["title"]
+        note["title"] = note.get("custom_title", "").strip() or note["title"]
+        return note
+
+    def get_note(self, note_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM notes WHERE id=?", (note_id,)).fetchone()
+        return self._display_note(row) if row else None
+
+    def update_note_title(self, note_id: int, title: str) -> None:
+        row = self.conn.execute("SELECT path FROM notes WHERE id=?", (note_id,)).fetchone()
+        if not row:
+            raise ValueError("笔记不存在。")
+        title = title.strip()
+        default_title = Path(row["path"]).stem
+        with self.conn:
+            self.conn.execute(
+                "UPDATE notes SET custom_title=? WHERE id=?",
+                ("" if not title or title == default_title else title, note_id),
+            )
 
     def get_source(self, source_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
@@ -699,18 +1008,24 @@ class Database:
             )
         )
 
-    def links_for_source(self, source_id: int) -> list[sqlite3.Row]:
-        return list(
-            self.conn.execute(
+    def links_for_source(self, source_id: int) -> list[dict]:
+        rows = self.conn.execute(
                 """
                 SELECT l.id AS link_id, l.locator, l.comment,
-                       n.id AS note_id, n.path, n.title, n.available
+                       n.id AS note_id, n.path, n.title AS default_title,
+                       n.custom_title, n.available
                 FROM links l JOIN notes n ON n.id=l.note_id
-                WHERE l.source_id=? ORDER BY n.title COLLATE NOCASE
+                WHERE l.source_id=?
+                ORDER BY COALESCE(NULLIF(n.custom_title, ''), n.title) COLLATE NOCASE
                 """,
                 (source_id,),
-            )
-        )
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["title"] = item["custom_title"] or item["default_title"]
+            result.append(item)
+        return result
 
     def links_for_group(self, root_id: int, group_name: str) -> list[sqlite3.Row]:
         return list(
@@ -800,5 +1115,12 @@ class Database:
     def counts(self) -> dict[str, int]:
         return {
             table: self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("notes", "sources", "links", "group_links")
+            for table in (
+                "notes",
+                "sources",
+                "links",
+                "group_links",
+                "collections",
+                "collection_notes",
+            )
         }
